@@ -1,0 +1,56 @@
+name: Project checks
+on:
+  push:
+    branches: [main, auto-dev/setup-v1, 'cloud/issue-*']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Validate configuration and changed source syntax
+        run: |
+          python3 -I - <<'PY'
+          import ast, json, pathlib, subprocess
+          cfg=json.loads(pathlib.Path(".github/auto-dev.json").read_text(encoding="utf-8"))
+          if type(cfg.get("version")) is not int or cfg["version"]!=1 or type(cfg.get("enabled")) is not bool:
+              raise ValueError("Invalid auto-dev configuration")
+          paths=subprocess.check_output(["git","diff","--diff-filter=ACMR","--name-only","-z","HEAD^","HEAD"]).split(b"\0")
+          for raw in filter(None,paths):
+              p=pathlib.Path(raw.decode())
+              if p.is_symlink() or not p.is_file() or p.stat().st_size>2000000:
+                  continue
+              if p.suffix==".py":
+                  ast.parse(p.read_bytes())
+              elif p.suffix in {".mjs",".cjs"}:
+                  subprocess.run(["node","--check",str(p.absolute())],check=True,capture_output=True)
+              elif p.suffix==".md" and p.stat().st_size==0:
+                  raise ValueError("Empty Markdown file")
+          PY
+  labels:
+    needs: validate
+    if: github.event_name == 'push' && github.actor == github.repository_owner && (github.ref_name == 'auto-dev/setup-v1' || github.ref_name == 'main')
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Create missing issue labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/labels?per_page=100" --jq '.[].name')
+          for pair in ready:0E8A16 doing:1D76DB review:FBCA04 blocked:B60205; do
+            name="ai:${pair%:*}"
+            if ! grep -Fxq "$name" <<< "$labels"; then
+              gh label create "$name" --repo "$GITHUB_REPOSITORY" --color "${pair#*:}"
+            fi
+          done
